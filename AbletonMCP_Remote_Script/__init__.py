@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.10.1"
+SCRIPT_VERSION = "1.10.2"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1493,9 +1493,11 @@ class AbletonMCP(ControlSurface):
         loop_end = requested.get("loop_end", finite_number(clip.loop_end, "loop_end", 0.0) if hasattr(clip, "loop_end") else None)
         if loop_start is not None and loop_end is not None and loop_end <= loop_start:
             raise ValueError("loop_end must be greater than loop_start")
+        # Apply order matters: warping first — Live clamps loop/marker points against the
+        # UNWARPED length, so raising warping after growing the loop fails the readback.
         changes = []
-        for key in ("loop_start", "loop_end", "start_marker", "end_marker",
-                    "warping", "warp_mode", "gain", "looping"):
+        for key in ("warping", "looping", "loop_start", "loop_end", "start_marker", "end_marker",
+                    "warp_mode", "gain"):
             if key not in requested: continue
             try: getattr(clip, key)
             except (AttributeError, RuntimeError): raise ValueError(key + " is unsupported on this host")

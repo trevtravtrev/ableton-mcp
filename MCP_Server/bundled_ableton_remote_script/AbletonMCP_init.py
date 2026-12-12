@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.10.0"
+SCRIPT_VERSION = "1.10.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1484,7 +1484,8 @@ class AbletonMCP(ControlSurface):
             if not 0 <= requested["warp_mode"] <= 5:
                 raise ValueError("warp_mode must be 0..5 (Beats, Tones, Texture, Re-Pitch, Complex, Complex Pro)")
         if "gain" in requested:
-            requested["gain"] = finite_number(requested["gain"], "gain", -24.0, 24.0)
+            # AudioClip.gain is a 0..1 property on this host (default 0.4), not dB.
+            requested["gain"] = finite_number(requested["gain"], "gain", 0.0, 1.0)
         for key in ("loop_start", "loop_end", "start_marker", "end_marker"):
             if key in requested:
                 requested[key] = finite_number(requested[key], key, 0.0)
@@ -1829,7 +1830,8 @@ class AbletonMCP(ControlSurface):
         if "sample_gain" in params:
             try: getattr(sample, "gain")
             except (AttributeError, RuntimeError): raise ValueError("sample_gain is unsupported on this host")
-            changes.append((sample, "gain", finite_number(params["sample_gain"], "sample_gain", -24.0, 24.0)))
+            # Simpler.sample.gain is also a 0..1 property (probed 2026-12-12), not dB.
+            changes.append((sample, "gain", finite_number(params["sample_gain"], "sample_gain", 0.0, 1.0)))
         if "sample_warp_mode" in params:
             value = strict_index(params["sample_warp_mode"], "sample_warp_mode")
             if not 0 <= value <= 5: raise ValueError("sample_warp_mode must be 0..5 (Beats, Tones, Texture, Re-Pitch, Complex, Complex Pro)")

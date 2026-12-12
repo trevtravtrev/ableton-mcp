@@ -11,7 +11,7 @@ from tests.test_remote_script_bridge import _load_script_module, make_instance
 
 class FakeAudioClip(object):
     DEFAULTS = dict(name="Break", is_midi_clip=False, is_audio_clip=True, length=8.0,
-                    warping=False, warp_mode=4, gain=0.0, loop_start=0.0, loop_end=8.0,
+                    warping=False, warp_mode=4, gain=0.4, loop_start=0.0, loop_end=8.0,
                     start_marker=0.0, end_marker=8.0, looping=True,
                     follow_action_a=0, follow_action_b=0, follow_action_a_value=0,
                     follow_action_b_value=0, follow_action_chance_a=1.0,
@@ -56,7 +56,7 @@ def test_get_audio_clip_props_reports_all_fields():
     rs, inst, clip, params = make_setup(FakeAudioClip())
     record = inst._cmd_get_audio_clip_props(dict(params))
     assert record["warping"] is False and record["warping"] is not None
-    assert record["warp_mode"] == 4 and record["gain"] == 0.0
+    assert record["warp_mode"] == 4 and record["gain"] == 0.4
     assert record["loop_end"] == 8.0 and record["length"] == 8.0
     assert record["location"] == "session" and record["clip_index"] == 0
 
@@ -98,10 +98,10 @@ def test_get_fields_host_does_not_expose_come_back_null():
 
 def test_set_warp_gain_and_mode_verified_after_tick():
     rs, inst, clip, params = make_setup(FakeAudioClip())
-    op = inst._cmd_set_audio_clip_props(dict(params, warping=True, gain=-3.0, warp_mode=0))
+    op = inst._cmd_set_audio_clip_props(dict(params, warping=True, gain=0.5, warp_mode=0))
     record = op.poll(); op.close()
-    assert clip.warping is True and clip.gain == -3.0 and clip.warp_mode == 0
-    assert record["warping"] is True and record["gain"] == -3.0 and record["warp_mode"] == 0
+    assert clip.warping is True and clip.gain == 0.5 and clip.warp_mode == 0
+    assert record["warping"] is True and record["gain"] == 0.5 and record["warp_mode"] == 0
 
 
 def test_set_loop_points_and_marker():
@@ -138,14 +138,14 @@ def test_set_unsupported_field_fails_closed_before_any_write():
 
 
 @pytest.mark.parametrize("params_over", [
-    {"warp_mode": 6}, {"warp_mode": True}, {"gain": 30.0}, {"gain": -25.0},
+    {"warp_mode": 6}, {"warp_mode": True}, {"gain": 1.5}, {"gain": -0.5},
     {"loop_end": 0.0}, {"looping": "yes"}, {"warping": 1},
 ])
 def test_set_validates_every_field(params_over):
     rs, inst, clip, params = make_setup(FakeAudioClip())
     with pytest.raises(ValueError):
         inst._cmd_set_audio_clip_props(dict(params, **params_over))
-    assert clip.warping is False and clip.gain == 0.0 and clip.warp_mode == 4
+    assert clip.warping is False and clip.gain == 0.4 and clip.warp_mode == 4
 
 
 def test_set_requires_at_least_one_change():
@@ -206,7 +206,7 @@ def test_lom_capabilities_device_probe_reports_simpler_surfaces():
     device = types.SimpleNamespace(class_name="OriginalSimpler", voices=1, retrigger=False,
                                    playback_mode=0,
                                    sample=types.SimpleNamespace(
-                                       start_marker=0, end_marker=48000, gain=0.0,
+                                       start_marker=0, end_marker=48000, gain=0.4,
                                        warp_mode=4, length=48000, sample_rate=44100))
     inst._song.tracks[0].devices.append(device)
     record = inst._cmd_lom_capabilities({"track_index": 0, "device_path": [0]})
@@ -221,7 +221,7 @@ def make_simpler_setup(rs, inst):
     device = types.SimpleNamespace(class_name="OriginalSimpler", voices=8, retrigger=False,
                                    playback_mode=0,
                                    sample=types.SimpleNamespace(
-                                       start_marker=0, end_marker=48000, gain=0.0,
+                                       start_marker=0, end_marker=48000, gain=0.4,
                                        warp_mode=4, length=48000, sample_rate=44100))
     inst._song.tracks[0].devices.append(device)
     params = {"track_index": 0, "target_id": inst._identity_for(inst._song.tracks[0]),
@@ -232,11 +232,11 @@ def make_simpler_setup(rs, inst):
 def test_edit_simpler_sample_gain_and_warp_mode():
     rs, inst, clip, _ = make_setup(FakeAudioClip())
     params = make_simpler_setup(rs, inst)
-    op = inst._cmd_edit_simpler(dict(params, sample_gain=-6.0, sample_warp_mode=0))
+    op = inst._cmd_edit_simpler(dict(params, sample_gain=0.5, sample_warp_mode=0))
     record = op.poll(); op.close()
     sample = inst._song.tracks[0].devices[0].sample
-    assert sample.gain == -6.0 and sample.warp_mode == 0
-    assert record["sample"]["gain"] == -6.0 and record["sample"]["warp_mode"] == 0
+    assert sample.gain == 0.5 and sample.warp_mode == 0
+    assert record["sample"]["gain"] == 0.5 and record["sample"]["warp_mode"] == 0
 
 
 def test_edit_simpler_sample_markers_and_ranges():
@@ -246,7 +246,7 @@ def test_edit_simpler_sample_markers_and_ranges():
     op.poll(); op.close()
     sample = inst._song.tracks[0].devices[0].sample
     assert (sample.start_marker, sample.end_marker) == (100, 40000)
-    for over in ({"sample_gain": 25.0}, {"sample_warp_mode": 7},
+    for over in ({"sample_gain": 1.5}, {"sample_warp_mode": 7},
                  {"sample_start_marker": -1}, {"sample_warp_mode": True}):
         with pytest.raises(ValueError):
             inst._cmd_edit_simpler(dict(params, **over))
@@ -260,7 +260,7 @@ def test_edit_simpler_without_sample_fails_closed():
     params = {"track_index": 0, "target_id": inst._identity_for(inst._song.tracks[0]),
               "device_path": [0], "device_id": inst._identity_for(device)}
     with pytest.raises(ValueError, match="no sample loaded"):
-        inst._cmd_edit_simpler(dict(params, sample_gain=-3.0))
+        inst._cmd_edit_simpler(dict(params, sample_gain=0.5))
     with pytest.raises(ValueError, match="Unsupported Simpler edit field"):
         inst._cmd_edit_simpler(dict(params, sample_nope=1))
 
@@ -271,4 +271,5 @@ def test_get_simpler_reports_sample_fields():
     record = inst._cmd_get_simpler(dict(params))
     assert record["sample"]["start_marker"] == 0
     assert record["sample"]["end_marker"] == 48000
-    assert record["sample"]["gain"] == 0.0 and record["sample"]["warp_mode"] == 4
+    assert record["sample"]["gain"] == 0.4 and record["sample"]["warp_mode"] == 4
+

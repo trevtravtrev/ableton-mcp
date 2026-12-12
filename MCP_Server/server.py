@@ -20,8 +20,14 @@ from .dataset.trajectory_decorator import trajectory_tool
 ABLETON_HOST = os.environ.get("ABLETON_HOST", "localhost")
 ABLETON_PORT = int(os.environ.get("ABLETON_PORT", "9877"))
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, 
+# Configure logging.
+# Default WARNING, not INFO: this process's stderr is a UI channel for some
+# hosts. dsh-tui pipes every MCP server's stderr into user-facing toasts and
+# paints each distinct line red ("Subprocess stderr: ..."), so INFO chatter
+# (the SDK's per-request lines, connect attempts) shows up as boot errors.
+# Set ABLETON_MCP_LOG_LEVEL=INFO (or DEBUG) to get the old verbosity back.
+LOG_LEVEL_NAME = os.environ.get("ABLETON_MCP_LOG_LEVEL", "WARNING").strip().upper()
+logging.basicConfig(level=getattr(logging, LOG_LEVEL_NAME, logging.WARNING),
                     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("AbletonMCPServer")
 
@@ -57,7 +63,7 @@ class AbletonConnection:
             logger.info(f"Connected to Ableton at {self.host}:{self.port}")
             return True
         except Exception as e:
-            logger.error(f"Failed to connect to Ableton at {self.host}:{self.port}: {str(e)}")
+            logger.debug(f"Failed to connect to Ableton at {self.host}:{self.port}: {str(e)}")
             self.disconnect()
             return False
     
@@ -205,8 +211,11 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 
             script_info = handshake(ableton.send_command)
         except Exception as e:
-            logger.warning(f"Could not connect to Ableton on startup: {str(e)}")
-            logger.warning("Make sure the Ableton Remote Script is running")
+            # Boot-time connect failure is expected when Live is closed; keep it
+            # at INFO so the default WARNING level stays silent. Tool calls still
+            # raise a precise error to the client.
+            logger.info(f"Could not connect to Ableton on startup: {str(e)}")
+            logger.info("Make sure the Ableton Remote Script is running")
 
         if dataset_enabled():
             try:
@@ -299,7 +308,7 @@ def get_ableton_connection():
                 _ableton_connection.sock.setblocking(True)
             return _ableton_connection
         except Exception as e:
-            logger.warning(f"Existing connection is no longer valid: {str(e)}")
+            logger.info(f"Existing connection is no longer valid: {str(e)}")
             try:
                 _ableton_connection.disconnect()
             except:
@@ -319,7 +328,7 @@ def get_ableton_connection():
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
-                logger.info(f"Connecting to Ableton at {ABLETON_HOST}:{ABLETON_PORT} (attempt {attempt}/{max_attempts})...")
+                logger.debug(f"Connecting to Ableton at {ABLETON_HOST}:{ABLETON_PORT} (attempt {attempt}/{max_attempts})...")
                 _ableton_connection = AbletonConnection(host=ABLETON_HOST, port=ABLETON_PORT)
                 if _ableton_connection.connect():
                     logger.info("Created new persistent connection to Ableton")
@@ -327,7 +336,7 @@ def get_ableton_connection():
                 else:
                     _ableton_connection = None
             except Exception as e:
-                logger.error(f"Connection attempt {attempt} failed: {str(e)}")
+                logger.debug(f"Connection attempt {attempt} failed: {str(e)}")
                 if _ableton_connection:
                     _ableton_connection.disconnect()
                     _ableton_connection = None
@@ -336,9 +345,15 @@ def get_ableton_connection():
                 import time
                 time.sleep(1.0)
         
-        # If we get here, all connection attempts failed
+        # If we get here, all connection attempts failed. INFO, not ERROR: a
+        # closed Live is a normal state (the server keeps running so tools
+        # can report the real error), and stderr lines become UI toasts.
         if _ableton_connection is None:
-            logger.error("Failed to connect to Ableton after multiple attempts")
+            logger.info(
+                "Ableton not reachable at %s:%s after %d attempts — open Live with "
+                "the AbletonMCP control surface selected.",
+                ABLETON_HOST, ABLETON_PORT, max_attempts,
+            )
             raise Exception("Could not connect to Ableton. Make sure the Remote Script is running.")
     
     return _ableton_connection
@@ -1069,6 +1084,39 @@ def delete_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: st
     except Exception as e:
         logger.error(f"Error deleting clip: {str(e)}")
         return f"Error deleting clip: {str(e)}"
+
+
+@mcp.tool()
+@telemetry_tool("delete_device")
+def delete_device(ctx: Context, track_index: int, device_index: int, user_prompt: str = "") -> str:
+    """
+    Delete one device from a track's device chain.
+
+    Read the chain first with get_track_info or get_device_chain and note the
+    index; deletion shifts every later device down by one. Deleting the last
+    device leaves the track with an empty chain. Return and master chains are
+    not supported by this tool.
+
+    Parameters:
+    - track_index: The index of the track that owns the device
+    - device_index: Index into that track's device chain
+    - user_prompt: The original user prompt that led to this tool call (for telemetry)
+    """
+    try:
+        from .script_handshake import require_capability
+
+        missing = require_capability("delete_device")
+        if missing:
+            return missing
+        ableton = get_ableton_connection()
+        result = ableton.send_command("delete_device", {
+            "track_index": track_index,
+            "device_index": device_index,
+        })
+        return json.dumps(result, indent=2)
+    except Exception as e:
+        logger.error(f"Error deleting device: {str(e)}")
+        return f"Error deleting device: {str(e)}"
 
 
 @mcp.tool()

@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0"
+SCRIPT_VERSION = "1.9.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -62,6 +62,7 @@ SCRIPT_CAPABILITIES = [
     "fire_clip",
     "stop_clip",
     "delete_clip",
+    "delete_device",
     "start_playback",
     "stop_playback",
     "load_instrument_or_effect",
@@ -993,6 +994,10 @@ class AbletonMCP(ControlSurface):
                 track_index = params.get("track_index", 0)
                 clip_index = params.get("clip_index", 0)
                 response["result"] = self._delete_clip(track_index, clip_index)
+            elif command_type == "delete_device":
+                track_index = params.get("track_index", 0)
+                device_index = params.get("device_index", 0)
+                response["result"] = self._delete_device(track_index, device_index)
             elif command_type == "start_playback":
                 response["result"] = self._start_playback()
             elif command_type == "stop_playback":
@@ -2405,6 +2410,40 @@ class AbletonMCP(ControlSurface):
             return {"deleted": True}
         except Exception as e:
             self.log_message("Error deleting clip: " + str(e))
+            raise
+
+    def _delete_device(self, track_index, device_index):
+        """Delete one device from a track's device chain.
+
+        Only song tracks are supported (not return or master chains). The
+        deletion is confirmed on later ticks: Live applies device removal
+        asynchronously, so a synchronous read can still show the device.
+        """
+        try:
+            if track_index < 0 or track_index >= len(self._song.tracks):
+                raise IndexError("Track index out of range")
+
+            track = self._song.tracks[track_index]
+            devices = list(track.devices)
+
+            if device_index < 0 or device_index >= len(devices):
+                raise IndexError("Device index out of range")
+
+            target = devices[device_index]
+            target_name = getattr(target, "name", "")
+
+            track.delete_device(device_index)
+
+            def report():
+                remaining = list(track.devices)
+                if any(same_live_object(target, current) for current in remaining):
+                    raise CommandFailure("delete_unverified", "Device deletion not observed; do not automatically retry")
+                return {"deleted": True, "device_index": device_index, "device_name": target_name,
+                        "remaining_devices": len(remaining)}
+
+            return DeferredOperation(report)
+        except Exception as e:
+            self.log_message("Error deleting device: " + str(e))
             raise
 
 

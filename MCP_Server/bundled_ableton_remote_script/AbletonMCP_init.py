@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.1"
+SCRIPT_VERSION = "1.10.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -89,6 +89,17 @@ SCRIPT_CAPABILITIES = [
 ROUTING_FIELDS = (("input_type", "input_routing_type"), ("input_channel", "input_routing_channel"),
                   ("output_type", "output_routing_type"), ("output_channel", "output_routing_channel"))
 
+# Probe-first property surfaces: every field is hasattr-guarded at write time, and
+# `lom_capabilities` reports what a concrete host object actually exposes. Exact LOM
+# names for follow actions / sample editing vary across Live versions; a missing
+# field fails closed before any write instead of guessing.
+AUDIO_CLIP_PROP_FIELDS = ("warping", "warp_mode", "gain", "loop_start", "loop_end",
+                          "start_marker", "end_marker", "looping")
+FOLLOW_ACTION_FIELDS = ("follow_action_a", "follow_action_b", "follow_action_a_value",
+                        "follow_action_b_value", "follow_action_chance_a", "follow_action_chance_b",
+                        "follow_action_jump_a", "follow_action_jump_b", "follow_action_loop_iterations")
+SAMPLE_EDIT_FIELDS = ("sample_start_marker", "sample_end_marker", "sample_gain", "sample_warp_mode")
+
 INTEGRATION_COMMANDS = {
     "get_transport": ("_cmd_get_transport", False),
     "set_song_settings": ("_cmd_set_song_settings", True),
@@ -106,6 +117,11 @@ INTEGRATION_COMMANDS = {
     "set_rack_chain": ("_cmd_set_rack_chain", True),
     "get_simpler": ("_cmd_get_simpler", False),
     "edit_simpler": ("_cmd_edit_simpler", True),
+
+    "get_audio_clip_props": ("_cmd_get_audio_clip_props", False),
+    "set_audio_clip_props": ("_cmd_set_audio_clip_props", True),
+    "set_clip_follow_action": ("_cmd_set_clip_follow_action", True),
+    "lom_capabilities": ("_cmd_lom_capabilities", False),
 
     "get_structure": ("_cmd_get_structure", False),
     "edit_structure": ("_cmd_edit_structure", True),
@@ -174,6 +190,17 @@ def values_equal(left, right):
         a, b = finite_number(left, "readback"), finite_number(right, "expected")
         return abs(a - b) <= max(1e-6, 1e-5 * max(abs(a), abs(b)))
     return same_live_object(left, right)
+
+
+def jsonable_value(value, limit=64):
+    """Coerce a LOM value (possibly a Boost.Python enum) to a JSON primitive."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(finite_number(value, "value"))
+    return str(value)[:limit]
 
 
 def preflight_changes(changes):
@@ -1396,7 +1423,7 @@ class AbletonMCP(ControlSurface):
         return DeferredOperation(step, max_ticks=100)
 
 
-    def _addressed_clip(self, params, writing=False):
+    def _addressed_clip_base(self, params, writing=False):
         track, kind, index = self._resolve_track(params, writing)
         if kind != "track": raise ValueError("Clips require a regular track")
         location = params.get("location")
@@ -1413,9 +1440,133 @@ class AbletonMCP(ControlSurface):
             except (AttributeError, RuntimeError): raise ValueError("Arrangement addressing is unsupported on this host")
             clip = clips[strict_index(clip_index, "clip_index", len(clips))]
         self._check_identity(clip, params.get("clip_id"), writing)
+        return clip, location, clip_index
+
+    def _addressed_clip(self, params, writing=False):
+        clip, _, _ = self._addressed_clip_base(params, writing)
         if not getattr(clip, "is_midi_clip", False): raise ValueError("Clip is not MIDI")
         self._checked_midi_clip_type_for_write(clip)
         return clip
+
+    def _addressed_audio_clip(self, params, writing=False):
+        clip, location, clip_index = self._addressed_clip_base(params, writing)
+        if not getattr(clip, "is_audio_clip", False): raise ValueError("Clip is not audio")
+        return clip, location, clip_index
+
+    def _audio_clip_props(self, clip):
+        out = {}
+        for key in AUDIO_CLIP_PROP_FIELDS:
+            try: out[key] = jsonable_value(getattr(clip, key))
+            except (AttributeError, RuntimeError): out[key] = None
+        return out
+
+    def _cmd_get_audio_clip_props(self, params):
+        clip, location, clip_index = self._addressed_audio_clip(params)
+        record = self._target_record(clip, location=location, clip_index=clip_index)
+        record.update(self._audio_clip_props(clip))
+        try: record["length"] = float(clip.length)
+        except (AttributeError, RuntimeError): record["length"] = None
+        return record
+
+    def _cmd_set_audio_clip_props(self, params):
+        selector_keys = {"track_index", "track_type", "target_id", "expected_track_name",
+                         "location", "clip_index", "clip_id"}
+        if set(params) - selector_keys - set(AUDIO_CLIP_PROP_FIELDS):
+            raise ValueError("Unknown audio clip field")
+        clip, location, clip_index = self._addressed_audio_clip(params, True)
+        requested = {key: params[key] for key in AUDIO_CLIP_PROP_FIELDS if key in params}
+        if not requested: raise ValueError("No audio clip change requested")
+        for key in ("warping", "looping"):
+            if key in requested and type(requested[key]) is not bool:
+                raise ValueError(key + " must be boolean")
+        if "warp_mode" in requested:
+            requested["warp_mode"] = strict_index(requested["warp_mode"], "warp_mode")
+            if not 0 <= requested["warp_mode"] <= 5:
+                raise ValueError("warp_mode must be 0..5 (Beats, Tones, Texture, Re-Pitch, Complex, Complex Pro)")
+        if "gain" in requested:
+            requested["gain"] = finite_number(requested["gain"], "gain", -24.0, 24.0)
+        for key in ("loop_start", "loop_end", "start_marker", "end_marker"):
+            if key in requested:
+                requested[key] = finite_number(requested[key], key, 0.0)
+        loop_start = requested.get("loop_start", finite_number(clip.loop_start, "loop_start", 0.0) if hasattr(clip, "loop_start") else None)
+        loop_end = requested.get("loop_end", finite_number(clip.loop_end, "loop_end", 0.0) if hasattr(clip, "loop_end") else None)
+        if loop_start is not None and loop_end is not None and loop_end <= loop_start:
+            raise ValueError("loop_end must be greater than loop_start")
+        changes = []
+        for key in ("loop_start", "loop_end", "start_marker", "end_marker",
+                    "warping", "warp_mode", "gain", "looping"):
+            if key not in requested: continue
+            try: getattr(clip, key)
+            except (AttributeError, RuntimeError): raise ValueError(key + " is unsupported on this host")
+            changes.append((clip, key, requested[key]))
+        return self._transaction(changes, lambda: self._cmd_get_audio_clip_props(params))
+
+    def _cmd_set_clip_follow_action(self, params):
+        selector_keys = {"track_index", "track_type", "target_id", "expected_track_name",
+                         "location", "clip_index", "clip_id"}
+        if set(params) - selector_keys - set(FOLLOW_ACTION_FIELDS):
+            raise ValueError("Unknown follow action field")
+        clip, location, clip_index = self._addressed_clip_base(params, True)
+        requested = {key: params[key] for key in FOLLOW_ACTION_FIELDS if key in params}
+        if not requested: raise ValueError("No follow action change requested")
+        for key in ("follow_action_a", "follow_action_b", "follow_action_a_value", "follow_action_b_value"):
+            if key in requested:
+                requested[key] = strict_index(requested[key], key)
+                if not 0 <= requested[key] <= 9:
+                    raise ValueError(key + " must be 0..9 (raw FollowAction enum; probe with lom_capabilities)")
+        for key in ("follow_action_chance_a", "follow_action_chance_b"):
+            if key in requested:
+                requested[key] = finite_number(requested[key], key, 0.0, 1.0)
+        for key in ("follow_action_jump_a", "follow_action_jump_b", "follow_action_loop_iterations"):
+            if key in requested:
+                value = strict_index(requested[key], key)
+                if not -128 <= value <= 127: raise ValueError(key + " must be -128..127")
+        changes = []
+        for key in FOLLOW_ACTION_FIELDS:
+            if key not in requested: continue
+            try: getattr(clip, key)
+            except (AttributeError, RuntimeError): raise ValueError(key + " is unsupported on this host")
+            changes.append((clip, key, requested[key]))
+        def report():
+            record = self._target_record(clip, location=location, clip_index=clip_index)
+            for key in requested:
+                try: record[key] = jsonable_value(getattr(clip, key))
+                except (AttributeError, RuntimeError): record[key] = None
+            return record
+        return self._transaction(changes, report)
+
+    def _cmd_lom_capabilities(self, params):
+        selector_keys = {"track_index", "track_type", "target_id", "expected_track_name",
+                         "location", "clip_index", "clip_id", "device_path", "device_index"}
+        if set(params) - selector_keys: raise ValueError("Unknown lom_capabilities field")
+        if params.get("location") is not None or params.get("clip_index") is not None:
+            clip, location, clip_index = self._addressed_clip_base(params)
+            present, values = [], {}
+            for key in sorted(set(AUDIO_CLIP_PROP_FIELDS) | set(FOLLOW_ACTION_FIELDS)):
+                try:
+                    values[key] = jsonable_value(getattr(clip, key))
+                    present.append(key)
+                except (AttributeError, RuntimeError):
+                    pass
+            record = self._target_record(clip, location=location, clip_index=clip_index)
+            record.update({"kind": "midi_clip" if getattr(clip, "is_midi_clip", False) else "audio_clip",
+                           "present": present, "values": values})
+            return record
+        _, dev, path = self._resolve_device(params)
+        device_present = []
+        for key in ("voices", "retrigger", "playback_mode"):
+            try: getattr(dev, key); device_present.append(key)
+            except (AttributeError, RuntimeError): pass
+        sample = getattr(dev, "sample", None)
+        sample_present = []
+        if sample is not None:
+            for key in ("start_marker", "end_marker", "gain", "warp_mode"):
+                try: getattr(sample, key); sample_present.append(key)
+                except (AttributeError, RuntimeError): pass
+        record = self._target_record(dev, device_path=path)
+        record.update({"kind": getattr(dev, "class_name", ""), "device_present": device_present,
+                       "sample_present": sample_present})
+        return record
 
     def _bounded_native_notes(self, clip):
         method = getattr(clip, "get_all_notes_extended", None)
@@ -1638,14 +1789,22 @@ class AbletonMCP(ControlSurface):
             try: out[key] = getattr(dev, key)
             except (AttributeError, RuntimeError): out[key] = None
         sample = getattr(dev, "sample", None)
-        out["sample"] = None if sample is None else {"length": int(sample.length), "sample_rate": int(sample.sample_rate)}
+        if sample is None:
+            out["sample"] = None
+        else:
+            sample_out = {"length": int(sample.length), "sample_rate": int(sample.sample_rate)}
+            for key in ("start_marker", "end_marker", "gain", "warp_mode"):
+                try: sample_out[key] = jsonable_value(getattr(sample, key))
+                except (AttributeError, RuntimeError): sample_out[key] = None
+            out["sample"] = sample_out
         return out
 
     def _cmd_edit_simpler(self, params):
         _, dev, path = self._resolve_device(params, True)
         if getattr(dev, "class_name", "") != "OriginalSimpler": raise ValueError("Selected device is not Simpler")
         selector_keys = {"track_index", "track_type", "target_id", "device_path", "device_index", "device_id", "expected_class"}
-        if set(params) - selector_keys - {"voices", "retrigger", "playback_mode"}: raise ValueError("Unsupported Simpler edit; sample/warp editing is deferred")
+        if set(params) - selector_keys - {"voices", "retrigger", "playback_mode"} - set(SAMPLE_EDIT_FIELDS):
+            raise ValueError("Unsupported Simpler edit field")
         changes = []
         for key, low, high in (("voices", 1, 32), ("playback_mode", 0, 2)):
             if key in params:
@@ -1656,6 +1815,27 @@ class AbletonMCP(ControlSurface):
         if "retrigger" in params:
             if type(params["retrigger"]) is not bool: raise ValueError("retrigger must be boolean")
             changes.append((dev, "retrigger", params["retrigger"]))
+        sample = getattr(dev, "sample", None)
+        if sample is None and any(key in params for key in SAMPLE_EDIT_FIELDS):
+            raise ValueError("Simpler has no sample loaded")
+        # Params use sample_* names; the LOM attributes on Simpler.sample do not.
+        sample_attr = {"sample_start_marker": "start_marker", "sample_end_marker": "end_marker",
+                       "sample_gain": "gain", "sample_warp_mode": "warp_mode"}
+        for key in ("sample_start_marker", "sample_end_marker"):
+            if key in params:
+                try: getattr(sample, sample_attr[key])
+                except (AttributeError, RuntimeError): raise ValueError(key + " is unsupported on this host")
+                changes.append((sample, sample_attr[key], strict_index(params[key], key)))
+        if "sample_gain" in params:
+            try: getattr(sample, "gain")
+            except (AttributeError, RuntimeError): raise ValueError("sample_gain is unsupported on this host")
+            changes.append((sample, "gain", finite_number(params["sample_gain"], "sample_gain", -24.0, 24.0)))
+        if "sample_warp_mode" in params:
+            value = strict_index(params["sample_warp_mode"], "sample_warp_mode")
+            if not 0 <= value <= 5: raise ValueError("sample_warp_mode must be 0..5 (Beats, Tones, Texture, Re-Pitch, Complex, Complex Pro)")
+            try: getattr(sample, "warp_mode")
+            except (AttributeError, RuntimeError): raise ValueError("sample_warp_mode is unsupported on this host")
+            changes.append((sample, "warp_mode", value))
         if not changes: raise ValueError("No Simpler change requested")
         return self._transaction(changes, lambda: self._cmd_get_simpler(params))
 

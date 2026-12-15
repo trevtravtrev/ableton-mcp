@@ -1,4 +1,5 @@
 """Focused tools; every command is explicitly registered and capability-gated."""
+import asyncio
 import json
 from typing import Any
 from mcp.server.fastmcp import Context
@@ -35,6 +36,206 @@ TOOL_DESCRIPTIONS = {
 }
 
 
+# These two helpers avoid the huge full-chain / full-track dumps that are the
+# normal cost of discovering display units and checking meters out of Live.
+# They reuse already-deployed read-only commands, so no Remote Script change is
+# needed: the server asks for the full payload once and returns only a compact
+# projection to the model.
+CUSTOM_TOOL_DESCRIPTIONS = {
+    "get_device_readout": "Compact display-aware readout for one device, including nested rack devices. params: track_index (default 0), track_type (default track), device_path (odd-length list of device/chain indices, e.g. [0,0,0]) OR device_index, optional parameter_index. Uses the existing get_device_chain command server-side and returns only the selected device with parameter display strings and IDs for guarded writes.",
+    "get_meter_summary": "Compact per-track meter/mixer snapshot for verifying several tracks at once. params: optional track_indices (list of 1..128 non-negative unique indices) or limit (1..128; default 128). Returns name, mute/solo/arm, raw volume/panning, output meter left/right/level, clip count, playing clip names and device count without clip-slot dumps.",
+}
+
+
+def _nonneg_int(value, name):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def build_device_readout_request(params):
+    """Validate get_device_readout params and split the chain-fetch request."""
+    if not isinstance(params, dict):
+        raise ValueError("params must be an object")
+    allowed = {"track_index", "track_type", "device_path", "device_index", "parameter_index"}
+    unknown = set(params) - allowed
+    if unknown:
+        raise ValueError("Unknown get_device_readout fields: " + ", ".join(sorted(unknown)))
+    track_index = _nonneg_int(params.get("track_index", 0), "track_index")
+    track_type = params.get("track_type", "track")
+    if track_type not in ("track", "return", "master"):
+        raise ValueError("track_type must be track, return or master")
+    if "device_path" in params and "device_index" in params:
+        raise ValueError("Give device_path or device_index, not both")
+    if "device_path" in params:
+        path = params["device_path"]
+        if not isinstance(path, list) or not path or len(path) > 9 or len(path) % 2 == 0:
+            raise ValueError("device_path must be an odd-length list of device/chain indices, at most 9")
+        path = [_nonneg_int(value, "device_path entry") for value in path]
+    else:
+        path = [_nonneg_int(params.get("device_index", 0), "device_index")]
+    parameter_index = params.get("parameter_index")
+    if parameter_index is not None:
+        parameter_index = _nonneg_int(parameter_index, "parameter_index")
+    return {"track_index": track_index, "track_type": track_type}, path, parameter_index
+
+
+def select_device_readout(chain, path, parameter_index=None):
+    """Project one resolved device out of a get_device_chain response."""
+    if not isinstance(chain, dict) or not isinstance(chain.get("devices"), list):
+        raise ValueError("Malformed device chain response")
+    node = chain
+    for offset, value in enumerate(path):
+        key = "devices" if offset % 2 == 0 else "chains"
+        children = node.get(key)
+        if not isinstance(children, list) or not 0 <= value < len(children):
+            raise ValueError("device_path does not resolve in this track's device chain")
+        node = children[value]
+    if not isinstance(node, dict):
+        raise ValueError("device_path did not resolve to a device")
+    reported = node.get("parameters")
+    if not isinstance(reported, list):
+        reported = []
+    params = []
+    for index, raw in enumerate(reported):
+        if not isinstance(raw, dict):
+            continue
+        idx = raw.get("parameter_index", index)
+        if parameter_index is not None and idx != parameter_index:
+            continue
+        params.append({
+            "parameter_index": idx,
+            "name": raw.get("name"),
+            "parameter_id": raw.get("parameter_id"),
+            "value": raw.get("value"),
+            "display": raw.get("display"),
+            "min": raw.get("min"),
+            "max": raw.get("max"),
+            "is_enabled": raw.get("is_enabled"),
+        })
+    if parameter_index is not None and not params:
+        raise ValueError("parameter_index is not present in the selected device's reported parameters")
+    device = {
+        "device_path": list(path),
+        "name": node.get("name"),
+        "class_name": node.get("class_name"),
+        "target_id": node.get("target_id"),
+        "can_have_chains": node.get("can_have_chains"),
+        "parameters": params,
+        "parameters_truncated": bool(node.get("parameters_truncated", False)),
+    }
+    return {
+        "track_index": chain.get("track_index"),
+        "track_type": chain.get("track_type"),
+        "track_name": chain.get("name"),
+        "track_target_id": chain.get("target_id"),
+        "device": device,
+    }
+
+
+async def run_device_readout(connection, params):
+    request, path, parameter_index = build_device_readout_request(params)
+    chain = await asyncio.to_thread(connection.send_command, "get_device_chain", request)
+    return json.dumps(select_device_readout(chain, path, parameter_index), allow_nan=False)
+
+
+def build_meter_summary_request(params):
+    if not isinstance(params, dict):
+        raise ValueError("params must be an object")
+    allowed = {"track_indices", "limit"}
+    unknown = set(params) - allowed
+    if unknown:
+        raise ValueError("Unknown get_meter_summary fields: " + ", ".join(sorted(unknown)))
+    limit = params.get("limit", 128)
+    if type(limit) is not int or not 1 <= limit <= 128:
+        raise ValueError("limit must be an integer in 1..128")
+    indices = params.get("track_indices")
+    if indices is not None:
+        if not isinstance(indices, list) or not 1 <= len(indices) <= 128:
+            raise ValueError("track_indices must be a list of 1..128 track indices")
+        indices = [_nonneg_int(i, "track_indices entry") for i in indices]
+        if len(set(indices)) != len(indices):
+            raise ValueError("track_indices must not contain duplicates")
+    return indices, limit
+
+
+def summarize_meters(overview, track_infos):
+    rows = []
+    for info in track_infos:
+        if not isinstance(info, dict):
+            raise ValueError("Malformed get_track_info response")
+        slots = info.get("clip_slots") or []
+        playing = []
+        clip_count = 0
+        for slot in slots:
+            if not isinstance(slot, dict):
+                continue
+            if slot.get("has_clip"):
+                clip_count += 1
+            clip = slot.get("clip")
+            if isinstance(clip, dict) and clip.get("is_playing"):
+                playing.append({"clip_index": slot.get("index"), "name": clip.get("name")})
+        rows.append({
+            "track_index": info.get("index"),
+            "name": info.get("name"),
+            "mute": bool(info.get("mute")),
+            "solo": bool(info.get("solo")),
+            "arm": bool(info.get("arm")),
+            "volume": info.get("volume"),
+            "panning": info.get("panning"),
+            "output_meter_left": info.get("output_meter_left"),
+            "output_meter_right": info.get("output_meter_right"),
+            "output_meter_level": info.get("output_meter_level"),
+            "clip_count": clip_count,
+            "playing_clips": playing,
+            "device_count": len(info.get("devices") or []),
+        })
+    return {
+        "tempo": overview.get("tempo"),
+        "track_count": overview.get("track_count"),
+        "tracks": rows,
+    }
+
+
+async def run_meter_summary(connection, params):
+    requested, limit = build_meter_summary_request(params)
+    overview = await asyncio.to_thread(connection.send_command, "get_tracks_overview", {"limit": 128})
+    if not isinstance(overview, dict):
+        raise ValueError("Malformed get_tracks_overview response")
+    listed = overview.get("tracks")
+    if not isinstance(listed, list):
+        raise ValueError("Malformed get_tracks_overview response")
+    if requested is None:
+        indices = [t.get("track_index", i) for i, t in enumerate(listed) if isinstance(t, dict)][:limit]
+    else:
+        if any(index >= len(listed) for index in requested):
+            raise ValueError("track_indices exceeds the tracks reported by this session")
+        indices = requested
+    infos = []
+    for index in indices:
+        info = await asyncio.to_thread(connection.send_command, "get_track_info", {"track_index": index})
+        if not isinstance(info, dict):
+            raise ValueError("Malformed get_track_info response")
+        infos.append(info)
+    return json.dumps(summarize_meters(overview, infos), allow_nan=False)
+
+
+def _make_custom_tool(get_connection, capability, runner):
+    async def tool(ctx: Context, params: dict[str, Any], user_prompt: str = "") -> str:
+        from .script_handshake import require_capability
+        connection = get_connection()
+        missing = require_capability(capability)
+        if missing:
+            raise ToolError(missing)
+        try:
+            return await runner(connection, params)
+        except ToolError:
+            raise
+        except Exception as error:
+            raise ToolError(str(error)) from error
+    return tool
+
+
 def register_tools(mcp, get_connection):
     def make_tool(command):
         async def tool(ctx: Context, params: dict[str, Any], user_prompt: str = "") -> str:
@@ -46,7 +247,6 @@ def register_tools(mcp, get_connection):
                 raise ToolError(missing)
             try:
                 # Socket IO may wait for several host ticks; keep the event loop free.
-                import asyncio
                 result = await asyncio.to_thread(connection.send_command, command, params)
                 return json.dumps(result, allow_nan=False)
             except Exception as error:
@@ -58,3 +258,14 @@ def register_tools(mcp, get_connection):
         tool = trajectory_tool(command, modifying=modifying)(tool)
         tool = rich_telemetry_tool(command)(tool)
         mcp.tool(name=command, description=description)(tool)
+
+    custom_commands = {
+        "get_device_readout": ("get_device_chain", run_device_readout),
+        "get_meter_summary": ("get_tracks_overview", run_meter_summary),
+    }
+    for name, (capability, runner) in custom_commands.items():
+        tool = _make_custom_tool(get_connection, capability, runner)
+        tool.__name__ = name
+        tool = trajectory_tool(name, modifying=False)(tool)
+        tool = rich_telemetry_tool(name)(tool)
+        mcp.tool(name=name, description=CUSTOM_TOOL_DESCRIPTIONS[name])(tool)
